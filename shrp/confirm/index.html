@@ -1,0 +1,223 @@
+<!doctype html>
+<!--
+  SHRP email confirm page. Contract: docs/recovery-sign-in-email-link-contract.md → "The confirm page".
+  Spec § 2d. Served at https://lukeschenker.com/shrp/confirm (Luke uploads this one file).
+
+  The Change email address template links here with ?token_hash=…&type=email_change&env=dev|prod.
+  Opening the page changes nothing (mail scanners open links): only the button confirms. The SHRP
+  app notices the confirmation itself, by refreshing its session (src/data/recovery/email-link.ts).
+
+  No analytics, no cookies, no storage, no request other than the pinned library and the one
+  confirm call (plus the sign-out that ends the session the confirm issued). The token is taken out
+  of the address bar once the library has loaded and the page is ready, so it is not left in
+  history or a shared screenshot; a reload after a failed library load still has it. A reload after
+  a confirm has no token, and shows the expired text.
+
+  Content Security Policy: scripts only from the pinned CDN file (its full URL, with its integrity
+  hash) and the
+  one inline script below, allowed by its SHA-256 hash rather than 'unsafe-inline'. EDITING THE
+  INLINE SCRIPT CHANGES ITS HASH: recompute it and update the CSP, or the page stops working. The
+  hash covers the exact text inside the last (inline) script element, newlines included:
+    python3 -c "import hashlib,base64;s=open('index.html').read();t=s.rsplit('</scr'+'ipt>',1)[0].rsplit('<scr'+'ipt>',1)[1];print(base64.b64encode(hashlib.sha256(t.encode()).digest()).decode())"
+
+  Every visible string is a PLACEHOLDER for Luke's wording ([LUKE COPY]); listed in
+  docs/recovery-sign-in-luke-wording.md. No em dashes.
+-->
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta
+      http-equiv="Content-Security-Policy"
+      content="default-src 'none'; script-src https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.108.0/dist/umd/supabase.js 'sha256-BnGvz80iEUNMuVXWAaB9ZX3JvyofCzmMm49Nuv7jJPo='; connect-src https://*.supabase.co; style-src 'unsafe-inline'; base-uri 'none'; form-action 'none'"
+    />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <meta name="robots" content="noindex" />
+    <meta name="referrer" content="no-referrer" />
+    <title>SHRP</title>
+    <style>
+      :root {
+        color-scheme: dark;
+      }
+      body {
+        margin: 0;
+        min-height: 100vh;
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        background: #0b0b0b;
+        color: #f2f2f2;
+        font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+      }
+      main {
+        max-width: 340px;
+        padding: 24px;
+        text-align: center;
+      }
+      h1 {
+        font-size: 20px;
+        font-weight: 600;
+        margin: 0 0 12px;
+      }
+      p {
+        font-size: 15px;
+        line-height: 1.45;
+        color: #cfcfcf;
+        margin: 0 0 24px;
+      }
+      button {
+        min-height: 48px;
+        padding: 0 32px;
+        border: 0;
+        border-radius: 24px;
+        background: #f2f2f2;
+        color: #0b0b0b;
+        font-size: 16px;
+        font-weight: 600;
+        cursor: pointer;
+      }
+      button:disabled {
+        opacity: 0.5;
+        cursor: default;
+      }
+      .note {
+        color: #e0a050;
+      }
+      [hidden] {
+        display: none !important;
+      }
+    </style>
+    <!-- Pinned to the app's own version (package.json), with its integrity hash. -->
+    <script
+      src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.108.0/dist/umd/supabase.js"
+      integrity="sha384-HlsOyqKcggCMG1je+4eTJKCduyUJxXpuVzI5SmMPXdo9VfJf/fKS57J3/z9EeaE+"
+      crossorigin="anonymous"
+    ></script>
+  </head>
+  <body>
+    <main>
+      <!-- [LUKE COPY] every string below -->
+      <section id="ready" hidden>
+        <h1>[Placeholder: confirm your email for SHRP]</h1>
+        <p id="retry" class="note" hidden>[Placeholder: couldn't confirm right now, try again]</p>
+        <button id="confirm" type="button">[Placeholder: Confirm]</button>
+      </section>
+      <section id="done" hidden>
+        <h1>[Placeholder: Email confirmed. You can return to SHRP.]</h1>
+      </section>
+      <section id="failed" hidden>
+        <h1>[Placeholder: This link has expired or was already used. Open SHRP and resend it.]</h1>
+      </section>
+    </main>
+    <script>
+      (function () {
+        // Both projects' URLs and publishable keys. Public by design: every app build carries them.
+        // The prod key is shrp-prod's publishable key (read from the project 2026-12-10).
+        var PROJECTS = {
+          dev: {
+            url: 'https://daclfpvhhweqflyhviou.supabase.co',
+            key: 'sb_publishable_4ggUMzf2mdjfJptJbhk78A_6myXITwJ',
+          },
+          prod: {
+            url: 'https://frvwgzxiicvpntyvyqbb.supabase.co',
+            key: 'sb_publishable_KaFEdOM2lyJIonssT8zptQ_PXc_5-Is',
+          },
+        };
+
+        function show(id) {
+          ['ready', 'done', 'failed'].forEach(function (name) {
+            document.getElementById(name).hidden = name !== id;
+          });
+        }
+        var button = document.getElementById('confirm');
+        var retryNote = document.getElementById('retry');
+
+        // Read once and kept in memory. Taken out of the address bar below, once the page works.
+        var params = new URLSearchParams(window.location.search);
+        var tokenHash = params.get('token_hash');
+        var type = params.get('type');
+        var env = params.get('env');
+
+        var project = Object.prototype.hasOwnProperty.call(PROJECTS, env) ? PROJECTS[env] : null;
+        // Missing or wrong parameters, or an unknown env: this link can never confirm anything.
+        if (!tokenHash || type !== 'email_change' || !project) {
+          show('failed');
+          return;
+        }
+        // The library did not load (offline, the CDN down): the link may still be good, so "try
+        // again", never "expired". No button: it could not work without the library. The query
+        // stays in the address bar, so a reload can still confirm.
+        if (!window.supabase || typeof window.supabase.createClient !== 'function') {
+          retryNote.hidden = false;
+          button.hidden = true;
+          show('ready');
+          return;
+        }
+
+        var client = window.supabase.createClient(project.url, project.key, {
+          auth: { persistSession: false, autoRefreshToken: false, detectSessionInUrl: false },
+        });
+        history.replaceState(null, '', location.pathname);
+        show('ready');
+
+        // Worth trying again: no answer (offline, a dropped connection, an error with no status),
+        // too many requests, or a server error. Anything else (otp_expired, an invalid or used
+        // token) is final.
+        function isPassing(error) {
+          if (!error || typeof error.status !== 'number') return true;
+          if (error.name === 'AuthRetryableFetchError') return true;
+          return error.status === 0 || error.status === 429 || error.status >= 500;
+        }
+
+        // The confirm signed this page in; end that session (the app keeps its own). One retry,
+        // then done either way: the email is confirmed whatever the sign-out does.
+        function signOutPage() {
+          return client.auth
+            .signOut({ scope: 'local' })
+            .then(function (result) {
+              if (result && result.error) throw result.error;
+            })
+            .catch(function () {
+              return client.auth.signOut({ scope: 'local' }).catch(function () {});
+            });
+        }
+
+        button.addEventListener('click', function () {
+          button.disabled = true;
+          retryNote.hidden = true;
+          client.auth
+            .verifyOtp({ token_hash: tokenHash, type: 'email_change' })
+            .then(
+              function (result) {
+                if (result.error) return { error: result.error };
+                // Confirmed only with something to show for it: a session or a user. No error and
+                // neither is not a confirmation, and there is no session to sign out.
+                var data = result.data || {};
+                return { error: null, confirmed: Boolean(data.session || data.user) };
+              },
+              function () {
+                // auth-js returns server refusals as `error`; a throw never reached an answer.
+                return { error: null, thrown: true };
+              },
+            )
+            .then(function (outcome) {
+              if (outcome.confirmed) {
+                return signOutPage().then(function () {
+                  show('done');
+                });
+              }
+              if (!outcome.error && !outcome.thrown) {
+                show('failed');
+                return;
+              }
+              if (outcome.thrown || isPassing(outcome.error)) {
+                retryNote.hidden = false;
+                button.disabled = false;
+                return;
+              }
+              show('failed');
+            });
+        });
+      })();
+    </script>
+  </body>
+</html>
