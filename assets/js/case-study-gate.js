@@ -148,7 +148,49 @@
         };
     }
 
-    window.CaseStudyGate = { render: render };
+    // A password in the link, so one link can be sent instead of a link plus a password:
+    //   lukeschenker.com/#portfolio-password=...  (the main form: after #, it never reaches the server or its logs)
+    //   lukeschenker.com/?portfolio-password=...  (also accepted)
+    // Works on the homepage and on each protected page. Returns the password (or null) and takes it out of the
+    // address bar straight away, so it doesn't show on a shared screen or in a copied link.
+    var URL_KEY = 'portfolio-password';
+    function takeUrlPassword() {
+        try {
+            var url = new URL(window.location.href);
+            var password = null;
+            // In the hash: only that one part is removed, so an ordinary anchor (#work) is left as it was
+            var parts = url.hash.slice(1).split('&').filter(function (part) {
+                if (part.indexOf(URL_KEY + '=') !== 0) return true;
+                password = decodeURIComponent(part.slice(URL_KEY.length + 1));
+                return false;
+            });
+            if (password === null && url.searchParams.has(URL_KEY)) {
+                password = url.searchParams.get(URL_KEY);
+                url.searchParams.delete(URL_KEY);
+            }
+            if (password === null) return null;
+            var hash = parts.join('&');
+            history.replaceState(history.state, '', url.pathname + url.search + (hash ? '#' + hash : ''));
+            return password.trim() || null;
+        } catch (e) {
+            return null;
+        }
+    }
+
+    // Checks a password with StatiCrypt and, if right, remembers it and opens the page (or, for the homepage modal,
+    // just remembers it). The password also works without its final "!": some apps leave a trailing "!" out of a
+    // link, and shorter links without it are sent too. Resolves true when it unlocked.
+    function unlock(staticrypt, password) {
+        var tries = /!$/.test(password) ? [password] : [password, password + '!'];
+        return tries.reduce(function (done, candidate) {
+            return done.then(function (ok) {
+                return ok || staticrypt.handleDecryptionOfPage(candidate, true)
+                    .then(function (result) { return result.isSuccessful; });
+            });
+        }, Promise.resolve(false));
+    }
+
+    window.CaseStudyGate = { render: render, takeUrlPassword: takeUrlPassword, unlock: unlock };
 
     // ---- Homepage modal (desktop) ----
     var me = document.currentScript;
@@ -158,11 +200,31 @@
         try { return !!localStorage.getItem(TEMPLATE_CONFIG.rememberPassphraseKey); } catch (e) { return false; }
     }
 
+    // A password in the link (takeUrlPassword above) is checked against a protected page and remembered, exactly as
+    // the modal does, so every protected link then opens unlocked, on phones too. A wrong one is dropped quietly: the
+    // links ask as usual. Until the check finishes, a click on a protected link waits for it.
+    var linkPassword = takeUrlPassword();
+    var unlocking = null;
+
     var gates = null;
-    fetch('/assets/data/case-study-gates.json', { cache: 'no-cache' })
+    var gatesLoaded = fetch('/assets/data/case-study-gates.json', { cache: 'no-cache' })
         .then(function (r) { return r.ok ? r.json() : null; })
         .then(function (data) { gates = data; })
         .catch(function () { /* no modal: links go to the gate pages */ });
+
+    if (linkPassword) {
+        unlocking = gatesLoaded.then(function () {
+            var path = gates && Object.keys(gates)[0];
+            if (!path) return false;
+            return Promise.all([loadConfig(path), loadEngine()]).then(function (got) {
+                if (!got[0]) return false;
+                return unlock(got[1].init(got[0], TEMPLATE_CONFIG), linkPassword);
+            });
+        }).catch(function () { return false; }).then(function (ok) {
+            unlocking = null;
+            return ok;
+        });
+    }
 
     var engine = null;
     function loadEngine() {
@@ -196,9 +258,9 @@
             return Promise.all([config, loadEngine()]).then(function (got) {
                 if (!got[0]) { window.location.href = href; return true; } // can't check here: the gate page will
                 var staticrypt = got[1].init(got[0], TEMPLATE_CONFIG);
-                return staticrypt.handleDecryptionOfPage(password, true).then(function (result) {
-                    if (result.isSuccessful) window.location.href = href; // remembered now, so it opens unlocked
-                    return result.isSuccessful;
+                return unlock(staticrypt, password).then(function (ok) {
+                    if (ok) window.location.href = href; // remembered now, so it opens unlocked
+                    return ok;
                 });
             }, function () { window.location.href = href; return true; });
         }, function () {
@@ -212,7 +274,16 @@
         var a = e.target.closest && e.target.closest('a[href]');
         if (!a) return;
         var url = new URL(a.href, window.location.href);
-        if (url.origin !== window.location.origin || !gates || !gates[url.pathname]) return;
+        if (url.origin !== window.location.origin) return;
+        if (unlocking) { // still checking a password from the link: go on once it's done
+            e.preventDefault();
+            unlocking.then(function () {
+                if (!gates || !gates[url.pathname] || !WIDE.matches || remembered()) window.location.href = url.href;
+                else openModal(url.pathname, url.pathname);
+            });
+            return;
+        }
+        if (!gates || !gates[url.pathname]) return;
         if (!WIDE.matches || remembered()) return; // phones and unlocked visitors go straight to the page
         e.preventDefault();
         openModal(url.pathname, url.pathname);
